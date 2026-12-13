@@ -17,6 +17,7 @@ from . import checkpoint
 from .dataset import dump, sha
 from .evaluate import evaluate, scores, verify
 from .prepare import prepare
+from .streaming import memory
 
 
 def parse(argv):
@@ -32,6 +33,8 @@ def parse(argv):
     p.add_argument('--test-start')
     p.add_argument('--no-probe', action='store_true')
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--prepare-only', action='store_true')
+    p.add_argument('--expect-stocks', type=int)
     args = p.parse_args(argv)
     if any(type(v) is int and v < 1 for v in vars(args).values()):
         p.error('Counts must be positive')
@@ -66,15 +69,18 @@ def device_for(args):
 def binding(args, config):
     meta = json.loads((args.data / 'manifest.json').read_text(encoding='utf8'))
     days = meta['days']
+    if args.expect_stocks and len(meta['codes']) != args.expect_stocks:
+        raise ValueError(f"Expected {args.expect_stocks} stocks, found {len(meta['codes'])}")
     args.val_start = args.val_start or days[int(len(days)*.8)]
     args.test_start = args.test_start or days[int(len(days)*.9)]
     if not days[0] < args.val_start < args.test_start <= days[-1]:
         raise ValueError('Invalid validation/test dates')
     params = {k: v for k, v in vars(args).items()
-              if k not in ('data', 'out', 'resume', 'stop_after', 'workers', 'save_seconds')}
+              if k not in ('data', 'out', 'resume', 'stop_after', 'workers', 'save_seconds',
+                           'prepare_only', 'expect_stocks')}
     root = Path(__file__).resolve().parents[1]
     paths = [root / 'cloud_training' / (name + '.py') for name in
-             ('checkpoint', 'dataset', 'train_transformer', 'prepare', 'evaluate')]
+             ('checkpoint', 'dataset', 'train_transformer', 'prepare', 'evaluate', 'streaming', 'probes')]
     paths += [root / (name + '.py') for name in (
         'analysis/transformer_model', 'analysis/transformer_trainer', 'analysis/transformer_utils',
         'analysis/transformer_features', 'analysis/transformer_scoring', 'data_processor/probe_selection',
@@ -128,9 +134,11 @@ def train(args, dataset, model, state, optimizer, scheduler, device):
             if state['step'] == 1 or state['step'] % 50 == 0:
                 peak = torch.cuda.max_memory_allocated()/2**30 if device.type == 'cuda' else 0
                 print(f"epoch={state['epoch']+1} day={i+1}/{len(train_days)} stocks={len(ends)} "
-                      f"step_s={time.monotonic()-start:.3f} peak_GiB={peak:.2f}", flush=True)
+                      f"step_s={time.monotonic()-start:.3f} peak_GiB={peak:.2f}", memory(), flush=True)
             if pause or state['step'] == 1 or time.monotonic()-last >= args.save_seconds:
                 checkpoint.save(args.out, state, model, optimizer, scheduler)
+                if state['step'] == 1:
+                    dump(args.out / 'started.json', True)
                 last = time.monotonic()
             if pause:
                 print('Paused after committed update', state['step'], flush=True)
@@ -157,8 +165,19 @@ def main(argv=None):
     config = {k: TRANSFORMER_CONFIG[k] for k in MODEL_CONFIG_KEYS}
     config['score_adjustment_policy'] = 'nonnegative_variance'
     identity = binding(args, config)
-    saved = checkpoint.read(args.out / 'latest.pt', identity) if args.resume else None
+    latest = args.out / 'latest.pt'
+    saved = checkpoint.read(latest, identity) if args.resume and latest.exists() else None
+    receipt = args.out / 'preparation.json'
+    if args.resume and receipt.exists():
+        if json.loads(receipt.read_text(encoding='utf8')) != identity:
+            raise ValueError('Preparation inputs or settings changed; use a new output folder')
+    elif args.resume and (not saved or (args.out / 'features').exists()):
+        raise ValueError('Missing preparation identity or checkpoint')
+    if args.resume and not saved and any((args.out / k).exists() for k in ('previous.pt','inference','started.json')):
+        raise ValueError('Training checkpoint missing; explicitly restore a trusted copy')
     args.out.mkdir(parents=True, exist_ok=args.resume)
+    if not receipt.exists():
+        dump(receipt, identity)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -166,6 +185,9 @@ def main(argv=None):
     selected = probe['selected_features']
     print('Prepared:', len(selected), 'features; days:', [len(s) for s in dataset.splits],
           'precision:', args.precision, 'seconds:', round(time.monotonic()-started, 2), flush=True)
+    if args.prepare_only:
+        print('Preparation complete; continue with --resume', memory(), flush=True)
+        return
     model = MultiHeadStockTransformer(len(selected), config, len(mapping)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=TRANSFORMER_CONFIG['learning_rate'])
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', patience=3)
@@ -199,5 +221,5 @@ def main(argv=None):
 if __name__ == '__main__':
     # Feature pool processes must not inherit an initialized HIP runtime.
     import multiprocessing
-    multiprocessing.set_start_method('spawn')
+    multiprocessing.freeze_support()
     main()

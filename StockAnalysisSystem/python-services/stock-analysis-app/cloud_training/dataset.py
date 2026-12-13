@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 KEY = ['ts_code', 'trade_date']
 PRICES = KEY + ['open', 'high', 'low', 'close', 'vol', 'amount']
@@ -62,27 +63,32 @@ def write_bundle(path, batches, days, source):
                                       columns=columns, parts=parts))
 
 
-def load_bundle(path):
+def iter_bundle(path, meta):
     path = Path(path)
-    meta = json.loads((path / 'manifest.json').read_text(encoding='utf8'))
     if meta['version'] != 1 or not meta['parts'] or meta['days'] != sorted(set(meta['days'])):
         raise ValueError('Invalid export')
-    frames, seen = [], set()
+    seen = set()
     for i, part in enumerate(meta['parts']):
         pair = []
         for name, cols in [('prices', PRICES), ('traditional', meta['columns'])]:
             file = path / f'{name}-{i:05d}.parquet'
             if file.is_symlink() or sha(file) != part[name]:
                 raise ValueError(f'Digest mismatch: {file.name}')
-            frame = pd.read_parquet(file)
-            if len(frame) != part['rows'] or list(frame) != cols:
+            if pq.ParquetFile(file).schema_arrow.names != cols:
+                raise ValueError('Schema mismatch')
+            frame = pd.read_parquet(file, columns=PRICES if name == 'prices' else KEY)
+            if len(frame) != part['rows']:
                 raise ValueError('Schema mismatch')
             pair.append(frame)
         check_keys(*pair, meta['days'], seen)
-        frames.append(pair[0])
+        yield pair[0]
     if sorted(seen) != meta['codes']:
         raise ValueError('Pool mismatch')
-    return pd.concat(frames, ignore_index=True), meta
+
+
+def load_bundle(path):
+    meta = json.loads((Path(path) / 'manifest.json').read_text(encoding='utf8'))
+    return pd.concat(iter_bundle(path, meta), ignore_index=True), meta
 
 
 def split_masks(panel, val_start, test_start):

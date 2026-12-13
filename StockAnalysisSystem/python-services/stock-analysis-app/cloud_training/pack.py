@@ -9,7 +9,8 @@ FILES = {
     'analysis': ['transformer_config', 'transformer_features', 'transformer_model',
                  'transformer_scoring', 'transformer_trainer', 'transformer_utils', 'training_control'],
     'data_processor': ['adjusted_market_panel', 'probe_selection', 'probe_rules'],
-    'cloud_training': ['checkpoint', 'dataset', 'prepare', 'train_transformer', 'evaluate'],
+    'cloud_training': ['checkpoint', 'dataset', 'prepare', 'train_transformer', 'evaluate',
+                       'streaming', 'probes'],
 }
 
 
